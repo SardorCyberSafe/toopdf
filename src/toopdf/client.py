@@ -49,7 +49,7 @@ from pydantic import BaseModel, Field, field_validator
 load_dotenv()
 
 _BASE_URL: str = os.getenv(
-    "TOOPDF_BASE_URL", "https://api.example.com"
+    "TOOPDF_BASE_URL", "https://deftpdf.com"
 ).rstrip("/")
 _MAX_FILE_SIZE_MB: int = int(os.getenv("TOOPDF_MAX_FILE_SIZE_MB", "50"))
 _MAX_FILE_SIZE_BYTES: int = _MAX_FILE_SIZE_MB * 1024 * 1024

@@ -13,7 +13,7 @@ class ToopdfConfig(BaseSettings):
     or from a .env file in the current directory.
     """
 
-    base_url: str = "https://api.example.com"
+    base_url: str = "https://deftpdf.com"
     max_file_size_mb: int = 50
     rate_limit_per_minute: int = 10
     log_level: str = "INFO"
