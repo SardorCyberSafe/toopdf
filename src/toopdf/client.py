@@ -247,9 +247,20 @@ class ToopdfClient:
 
     def _save_cookies(self) -> None:
         if self._client:
-            for k, v in self._client.cookies.items():
-                if isinstance(v, str):
-                    self._cookie_jar[k] = v
+            try:
+                # httpx Cookies.items() can raise "Multiple cookies exist"
+                # Access the cookie jar directly
+                import http.cookies as _cookies
+                jar = self._client.cookies.jar
+                if isinstance(jar, _cookies.SimpleCookie):
+                    seen = set()
+                    for key, morsel in jar.items():
+                        if key not in seen:
+                            seen.add(key)
+                            if isinstance(morsel.value, str):
+                                self._cookie_jar[key] = morsel.value
+            except Exception as exc:
+                logger.warning(f"Failed to save cookies: {exc}")
         self._cookie_jar.save()
 
     # ------------------------------------------------------------------

@@ -1,3 +1,3 @@
 streamlit>=1.28
 loguru>=0.7
-toopdf>=0.4.0
+toopdf>=0.4.1
