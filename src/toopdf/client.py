@@ -422,31 +422,38 @@ class ToopdfClient:
         path = self._validate_file_path(file_path)
         result = await self.upload(path, tool="translate")
 
-        async def _create_page() -> str:
+        async def _create_page() -> dict:
             resp = await self._request(
                 "POST",
                 f"/create_translate_page/{result.document_operation_id}",
-                json={"texts": [[""]], "type": "pdf"},
+                json={"type": "pdf"},
             )
-            return resp.json().get("token", "")
+            return resp.json()
 
-        token = await self._retry(_create_page)
+        page_data = await self._retry(_create_page)
+        page_token = page_data.get("token", "")
+        pages_payload: dict = page_data.get("pages", {})
+        if not pages_payload and "page_count" in page_data:
+            pages_payload = {str(i): "" for i in range(1, page_data["page_count"] + 1)}
 
         async def _create_pdf() -> dict:
+            payload: dict = {
+                "_token": self._csrf,
+                "operation_id": self._operation_id,
+                "uuid": self._uuid,
+                "file_name": path.name,
+                "pages": pages_payload,
+                "server_path": "/",
+                "scale": 1,
+                "document_id": result.document_id,
+                "is_preview_mode": False,
+            }
+            if page_token:
+                payload["translate_page_token"] = page_token
             resp = await self._request(
                 "POST",
                 "/create_translate_pdf",
-                json={
-                    "_token": self._csrf,
-                    "operation_id": self._operation_id,
-                    "uuid": self._uuid,
-                    "file_name": path.name,
-                    "pages": {},
-                    "server_path": "/",
-                    "scale": 1,
-                    "document_id": result.document_id,
-                    "is_preview_mode": False,
-                },
+                json=payload,
             )
             return resp.json()
 
