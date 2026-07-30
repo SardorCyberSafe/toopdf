@@ -1,10 +1,4 @@
-"""Unit tests for the Toopdf client.
-
-Tests cover the async ``ToopdfClient`` (validation helpers, error behaviour,
-path-traversal guards) and the sync ``Toopdf`` wrapper the CLI depends on.
-
-Uses the automatic ``_patch_async_client`` fixture from conftest.py.
-"""
+"""Unit tests for the Toopdf client."""
 
 from __future__ import annotations
 
@@ -12,165 +6,102 @@ from pathlib import Path
 
 import pytest
 
-from toopdf.client import (
-    ConvertResult,
-    FileTooLargeError,
-    PathTraversalError,
-    Toopdf,
-    ToopdfClient,
-    UploadResult,
-    ValidationError,
-    _MAX_FILE_SIZE_BYTES,
-    _raise_if_traversal,
-    _validate_lang,
-    _validate_tool,
-)
-
-
-# ===========================================================================
-# Sync-wrapper tests
-# ===========================================================================
+from toopdf.client import Toopdf, UploadResult, VALID_TOOLS
+from toopdf.exceptions import FileTooLargeError, InvalidLanguageError, InvalidToolError
 
 
 class TestListTools:
-    """Tests for ``Toopdf.list_tools()`` (sync wrapper)."""
+    """Tests for list_tools()."""
 
-    def test_lists_expected_tools(self, sample_pdf: Path) -> None:
-        with Toopdf(api_key="test") as api:
+    def test_returns_list_of_strings(self) -> None:
+        with Toopdf() as api:
             tools = api.list_tools()
-        assert len(tools) >= 3
-        names = [t.name for t in tools]
-        assert "pdf-to-word" in names
-        assert "translate" in names
-        assert "compress" in names
-
-    def test_returns_tool_info_objects(self, sample_pdf: Path) -> None:
-        with Toopdf(api_key="test") as api:
-            tools = api.list_tools()
-        for tool in tools:
-            assert hasattr(tool, "name")
-            assert tool.name
+        assert isinstance(tools, list)
+        assert len(tools) >= 30
+        assert all(isinstance(t, str) for t in tools)
+        assert "translate" in tools
+        assert "pdf-to-word" in tools
 
 
-class TestUploadSync:
-    """Tests for ``Toopdf.upload()`` (sync wrapper)."""
+class TestUpload:
+    """Tests for upload()."""
 
     def test_upload_success(self, sample_pdf: Path) -> None:
-        with Toopdf(api_key="test") as api:
+        with Toopdf() as api:
             result = api.upload(sample_pdf)
         assert isinstance(result, UploadResult)
-        assert result.file_id == "file_mock_001"
+        assert result.document_id == 42
+
+    def test_upload_missing_file(self) -> None:
+        with Toopdf() as api:
+            with pytest.raises(FileNotFoundError):
+                api.upload("/nonexistent/file.pdf")
+
+    def test_upload_file_too_large(self, tmp_path: Path) -> None:
+        large = tmp_path / "large.pdf"
+        size = 51 * 1024 * 1024
+        large.write_bytes(b"\x00" * size)
+        with Toopdf() as api:
+            with pytest.raises(FileTooLargeError):
+                api.upload(large)
 
 
-class TestTranslateSync:
-    """Tests for ``Toopdf.translate()`` (sync wrapper)."""
+class TestTranslate:
+    """Tests for translate()."""
 
     def test_translate_flow(self, sample_pdf: Path) -> None:
-        with Toopdf(api_key="test") as api:
+        with Toopdf() as api:
             result = api.translate(sample_pdf, from_lang="en", to_lang="uz")
         assert isinstance(result, Path)
         assert result.exists()
         content = result.read_bytes()
         assert b"%PDF-1.4" in content
+        result.unlink(missing_ok=True)
 
-    def test_translate_with_output_name(self, sample_pdf: Path, tmp_path: Path) -> None:
-        out = tmp_path / "my_translated.pdf"
-        with Toopdf(api_key="test") as api:
-            result = api.translate(sample_pdf, from_lang="en", to_lang="uz", output_name=str(out))
-        assert result == out
-        assert out.exists()
+    def test_translate_invalid_language(self, sample_pdf: Path) -> None:
+        with Toopdf() as api:
+            with pytest.raises(InvalidLanguageError):
+                api.translate(sample_pdf, from_lang="en", to_lang="invalid")
 
 
-class TestConvertSync:
-    """Tests for ``Toopdf.convert()`` (sync wrapper)."""
+class TestConvert:
+    """Tests for convert()."""
 
     def test_convert_flow(self, sample_pdf: Path) -> None:
-        with Toopdf(api_key="test") as api:
+        with Toopdf() as api:
             result = api.convert("pdf-to-word", sample_pdf)
-        assert isinstance(result, ConvertResult)
-        assert result.download_url is not None
-        assert result.status == "ok"
+        assert isinstance(result, dict)
+        assert "status" in result
 
     def test_convert_invalid_tool(self, sample_pdf: Path) -> None:
-        with Toopdf(api_key="test") as api:
-            with pytest.raises(ValidationError):
+        with Toopdf() as api:
+            with pytest.raises(InvalidToolError):
                 api.convert("nonexistent-tool", sample_pdf)
 
 
-# ===========================================================================
-# Unit tests (standalone helpers, no client needed)
-# ===========================================================================
+class TestCSRF:
+    """Tests for CSRF token fetching."""
+
+    def test_csrf_fetched_directly(self) -> None:
+        """Test that csrf_from extracts the token correctly."""
+        from toopdf.client import ToopdfClient
+        import asyncio
+        
+        async def _test():
+            client = ToopdfClient(base_url="https://deftpdf.com")
+            # Don't call _get_client, just use the client directly
+            token = await client.csrf_from("/translate")
+            return token, client._csrf
+        
+        token, csrf = asyncio.run(_test())
+        assert token == "fake-csrf-abc"
+        assert csrf == "fake-csrf-abc"
 
 
-class TestValidationFunctions:
-    """Tests for the standalone validation helpers."""
+class TestValidation:
+    """Tests for input validation."""
 
-    def test_validate_lang_accepts_valid(self) -> None:
-        assert _validate_lang("en") == "en"
-        assert _validate_lang("uz") == "uz"
-        assert _validate_lang("fr") == "fr"
-
-    def test_validate_lang_rejects_invalid(self) -> None:
-        with pytest.raises(ValidationError, match="Invalid language code"):
-            _validate_lang("")
-        with pytest.raises(ValidationError, match="Invalid language code"):
-            _validate_lang("eng")
-        with pytest.raises(ValidationError, match="Invalid language code"):
-            _validate_lang("123")
-        with pytest.raises(ValidationError, match="Invalid language code"):
-            _validate_lang("FR")  # regex is case-sensitive, only lowercase
-
-    def test_validate_tool_accepts_known(self) -> None:
-        assert _validate_tool("translate") == "translate"
-        assert _validate_tool("pdf-to-word") == "pdf-to-word"
-
-    def test_validate_tool_rejects_unknown(self) -> None:
-        with pytest.raises(ValidationError, match="Unknown tool"):
-            _validate_tool("")
-        with pytest.raises(ValidationError, match="Unknown tool"):
-            _validate_tool("nonexistent-tool")
-
-
-class TestPathTraversal:
-    """Tests for the ``_raise_if_traversal`` guard."""
-
-    def test_absolute_path_allowed(self, tmp_path: Path) -> None:
-        """Absolute paths should be accepted (they point to real files)."""
-        f = tmp_path / "real.pdf"
-        f.write_bytes(b"dummy")
-        result = _raise_if_traversal(str(f))
-        assert result == f
-
-    def test_parent_reference_rejected(self) -> None:
-        with pytest.raises(PathTraversalError, match="parent-directory"):
-            _raise_if_traversal("uploads/../../etc/passwd")
-
-    def test_legitimate_relative_path_ok(self, tmp_path: Path) -> None:
-        import os
-        old = Path.cwd()
-        os.chdir(tmp_path)
-        try:
-            legit = Path("my.pdf")
-            legit.write_bytes(b"dummy")
-            result = _raise_if_traversal("my.pdf")
-            assert result == Path("my.pdf")
-        finally:
-            os.chdir(old)
-
-
-class TestFileTooLarge:
-    """Tests for file-size enforcement in ``ToopdfClient.upload()``."""
-
-    async def test_upload_rejects_oversized(self, tmp_path: Path) -> None:
-        import os
-        old = Path.cwd()
-        os.chdir(tmp_path)
-        try:
-            large = Path("oversized.pdf")
-            size = _MAX_FILE_SIZE_BYTES + 1
-            large.write_bytes(b"\x00" * size)
-            client = ToopdfClient(api_key="test-key")
-            with pytest.raises(FileTooLargeError, match="exceeds the maximum"):
-                await client.upload(large)
-        finally:
-            os.chdir(old)
+    def test_tool_validation(self) -> None:
+        with Toopdf() as api:
+            with pytest.raises(InvalidToolError):
+                api._client._validate_tool("not-a-tool")

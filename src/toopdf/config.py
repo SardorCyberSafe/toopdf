@@ -1,22 +1,21 @@
 """Configuration management for Toopdf.
 
-Uses pydantic-settings to load config from environment variables and .env files.
+Loads from environment variables with TOOPDF_ prefix.
 """
 
-from pydantic_settings import BaseSettings
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
 
 
-class ToopdfConfig(BaseSettings):
-    """Configuration model for Toopdf.
+@dataclass
+class ToopdfConfig:
+    """Configuration model for Toopdf."""
 
-    Loads from environment variables with TOOPDF_ prefix,
-    or from a .env file in the current directory.
-    """
-
-    base_url: str = "https://deftpdf.com"
-    max_file_size_mb: int = 50
-    rate_limit_per_minute: int = 10
-    log_level: str = "INFO"
-    cookie_encrypt_key: str = ""
-
-    model_config = {"env_prefix": "TOOPDF_", "env_file": ".env"}
+    base_url: str = field(default_factory=lambda: os.getenv("TOOPDF_BASE_URL", "https://deftpdf.com"))
+    max_file_size_mb: int = field(default_factory=lambda: int(os.getenv("TOOPDF_MAX_FILE_SIZE_MB", "50")))
+    rate_limit_per_minute: int = field(default_factory=lambda: int(os.getenv("TOOPDF_RATE_LIMIT_PER_MINUTE", "10")))
+    log_level: str = field(default_factory=lambda: os.getenv("TOOPDF_LOG_LEVEL", "INFO"))
+    cookie_encrypt_key: str = field(default_factory=lambda: os.getenv("TOOPDF_COOKIE_ENCRYPT_KEY", ""))

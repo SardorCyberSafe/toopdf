@@ -163,7 +163,12 @@ def _make_progress(*, transient: bool = False) -> Progress:
 
 def _version_callback(value: bool) -> None:
     if value:
-        console.print("[bold green]toopdf[/] version [bold]0.1.0[/]")
+        try:
+            from toopdf import __version__
+            ver = __version__
+        except Exception:
+            ver = "0.0.0"
+        console.print(f"[bold green]toopdf[/] version [bold]{ver}[/]")
         raise typer.Exit()
 
 
@@ -199,16 +204,10 @@ def list_tools(
     )
     table.add_column("#", style="dim", width=4, no_wrap=True)
     table.add_column("Name", style="green", no_wrap=True)
-    table.add_column("Description", style="white")
-    table.add_column("Category", style="yellow")
+    table.add_column("Name", style="green", no_wrap=True)
 
     for idx, tool in enumerate(tools, start=1):
-        name = getattr(tool, "name", getattr(tool, "id", "Unknown"))
-        desc = getattr(tool, "description", "") or ""
-        category = getattr(tool, "category", getattr(tool, "type", "General")) or "General"
-        if len(desc) > 80:
-            desc = desc[:77] + "…"
-        table.add_row(str(idx), name, desc, category)
+        table.add_row(str(idx), tool)
 
     console.print(table)
 
@@ -268,10 +267,18 @@ def translate(
     with Toopdf() as api:
         with _make_progress() as progress:
             progress.add_task("translating", total=None, start=True)
-            result = api.translate(str(src), from_lang=from_lang, to_lang=to_lang)
+            result_path = api.translate(str(src), from_lang=from_lang, to_lang=to_lang)
 
-    _write_result(result, out)
-    console.print(f"[bold green]✓[/] Translated PDF saved to [bold]{escape(str(out))}[/]")
+    # result_path is already a Path to the translated file
+    if isinstance(result_path, Path) and result_path.exists():
+        import shutil
+        shutil.copy(result_path, out)
+        if out != result_path:
+            result_path.unlink(missing_ok=True)
+        console.print(f"[bold green]✓[/] Translated PDF saved to [bold]{escape(str(out))}[/]")
+    else:
+        _write_result(result_path, out)
+        console.print(f"[bold green]✓[/] Translated PDF saved to [bold]{escape(str(out))}[/]")
 
     if verbose:
         console.print(f"[dim]  Source language : {from_lang}[/]")
@@ -317,7 +324,7 @@ def convert(
     with Toopdf() as api:
         # Friendly warning if tool name looks unknown
         available_tools = api.list_tools()
-        known = {t.get("name", t.get("id")) for t in available_tools}
+        known = set(available_tools)
         if tool not in known:
             console.print(
                 f"[yellow]⚠[/] Tool '[yellow]{escape(tool)}[/]' may not be "
@@ -347,7 +354,10 @@ def convert(
     suffix = ext_map.get(tool, f".{tool.rsplit('-', 1)[-1]}")
     out = Path(output) if output else src.parent / f"{src.stem}{suffix}"
 
-    _write_result(result, out)
+    _write_result(result, out) if not (isinstance(result, Path) and result.exists()) else None
+    if isinstance(result, Path) and result.exists():
+        import shutil
+        shutil.copy(result, out)
     console.print(f"[bold green]✓[/] Converted file saved to [bold]{escape(str(out))}[/]")
 
     if verbose:

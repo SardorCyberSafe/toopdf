@@ -1,12 +1,9 @@
-"""Pytest fixtures for Toopdf tests.
-
-Patches httpx.AsyncClient globally so all client instances get mocked responses.
-"""
+"""Pytest fixtures for Toopdf tests."""
 
 from __future__ import annotations
 
 import tempfile
-from collections.abc import AsyncIterator, Generator
+from collections.abc import AsyncGenerator, Generator
 from pathlib import Path
 from typing import Any
 
@@ -17,81 +14,53 @@ from pytest_mock import MockerFixture
 
 @pytest.fixture(autouse=True)
 def _patch_async_client(mocker: MockerFixture) -> None:
-    """Auto-use: patch httpx.AsyncClient for every test so no real HTTP calls."""
-
-    class _AsyncBytesIter:
-        """Helper to provide an async iterator over bytes."""
-        def __init__(self, data: bytes):
-            self._data = data
-            self._pos = 0
-
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self) -> bytes:
-            chunk_size = 4096
-            if self._pos >= len(self._data):
-                raise StopAsyncIteration
-            chunk = self._data[self._pos:self._pos + chunk_size]
-            self._pos += chunk_size
-            return chunk
+    """Auto-use: patch httpx.AsyncClient for every test."""
 
     class _FakeAsyncClient:
         def __init__(self, *args, **kwargs):
             pass
 
-        async def get(self, url, **kwargs):
-            return await self.request("GET", url, **kwargs)
-
-        async def post(self, url, **kwargs):
-            return await self.request("POST", url, **kwargs)
-
-        async def put(self, url, **kwargs):
-            return await self.request("PUT", url, **kwargs)
-
         async def request(self, method, url, **kwargs):
-            req = httpx.Request(method, url)
-            if url.endswith("/api/tools"):
-                return httpx.Response(200, request=req, json={
-                    "tools": [
-                        {"name": "pdf-to-word", "label": "PDF to Word", "description": "Convert PDF to Word"},
-                        {"name": "translate", "label": "Translate PDF", "description": "Translate PDF content"},
-                        {"name": "compress", "label": "Compress PDF", "description": "Reduce PDF file size"},
-                    ],
-                    "count": 3,
-                })
-            if "/api/upload/start" in url:
-                return httpx.Response(200, request=req, json={"upload_url": "/api/upload/test-123"})
-            if "/api/upload/" in url and "start" not in url:
-                return httpx.Response(200, request=req, json={
-                    "file_id": "file_mock_001",
-                    "filename": "test.pdf",
-                    "size_bytes": 1024,
-                })
-            if "/api/convert" in url:
-                return httpx.Response(200, request=req, json={
-                    "download_url": "https://example.com/download/result.pdf",
-                    "file_id": "file_result_1",
-                    "status": "ok",
-                })
-            if "/api/translate" in url:
-                return httpx.Response(200, request=req, json={
-                    "download_url": "https://example.com/download/translated.pdf",
-                    "file_id": "file_translated_1",
-                    "status": "ok",
-                })
-            if "csrf" in url.lower():
-                return httpx.Response(200, request=req, json={"token": "fake-csrf-token-abc123"})
-            return httpx.Response(404, request=req, json={"error": f"not found: {url}"})
+            from httpx import Request, Response
 
-        def stream(self, method, url, **kwargs):
-            """Return a mock streaming response for download URLs.
+            req = Request(method, url)
 
-            NOTE: This is NOT async — httpx.AsyncClient.stream() returns an
-            async context manager synchronously, not a coroutine.
-            """
-            content = b"%PDF-1.4 fake translated content\n"
-            return _FakeStreamResponse(content)
+            # CSRF page
+            if "csrf" in url.lower() or url.endswith("/translate"):
+                return Response(200, request=req, text='<html><head><meta name="csrf-token" content="fake-csrf-abc" /></head></html>')
+
+            # Upload
+            if url.endswith("/tool/upload"):
+                return Response(200, request=req, json={
+                    "status": "success",
+                    "document_id": 42,
+                    "files": [1],
+                    "upload_id": "up_98765",
+                    "document_uuid": "doc-uuid-abc",
+                    "document_operation_id": "op-def123",
+                    "result_upload_token": "tok_xyz",
+                })
+
+            # Translate page
+            if "create_translate_page" in url:
+                return Response(200, request=req, json={"token": "translate-page-token"})
+
+            # Translate PDF
+            if url.endswith("/create_translate_pdf"):
+                return Response(200, request=req, json={"url": "https://deftpdf.com/download/result.pdf"})
+
+            # Download
+            if url.endswith("/download/result.pdf"):
+                return Response(200, request=req, content=b"%PDF-1.4 fake translated content\n")
+
+            # Convert
+            if "process_" in url:
+                return Response(200, request=req, json={
+                    "download_url": "https://deftpdf.com/dl/abc",
+                    "status": "completed",
+                })
+
+            return Response(404, request=req, json={"error": f"not found: {url}"})
 
         async def aclose(self):
             pass
@@ -106,37 +75,22 @@ def _patch_async_client(mocker: MockerFixture) -> None:
         def is_closed(self):
             return False
 
-        headers: dict = {}
+        @property
+        def headers(self) -> dict:
+            return {}
 
-    class _FakeStreamResponse:
-        """Mimics an httpx streaming response for download()."""
-
-        def __init__(self, content: bytes):
-            self._content = content
-            self.headers = {"Content-Length": str(len(content))}
-
-        def raise_for_status(self):
+        @headers.setter
+        def headers(self, val):
             pass
 
-        async def aiter_bytes(self):
-            yield self._content
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            pass
+        @property
+        def cookies(self):
+            class _FakeCookies:
+                def items(self):
+                    return []
+            return _FakeCookies()
 
     mocker.patch("httpx.AsyncClient", return_value=_FakeAsyncClient())
-
-
-@pytest.fixture
-def mock_client() -> Generator[Any, None, None]:
-    """Return a sync ``Toopdf`` wrapper ready to use."""
-    from toopdf.client import Toopdf
-
-    with Toopdf(api_key="test-api-key") as client:
-        yield client
 
 
 @pytest.fixture

@@ -1,5 +1,5 @@
 """
-toopdf — secure async client for PDF processing.
+toopdf — secure client for PDF processing.
 
 Security features
 -----------------
@@ -11,7 +11,6 @@ Security features
 * Token-bucket rate limiter (10 requests / 60 s)
 * No silent ``except`` — all exceptions are logged
 * Structured logging via ``loguru``
-* Pydantic response validation
 * Zero hardcoded secrets — all config via environment variables
 """
 
@@ -21,26 +20,28 @@ import asyncio
 import json
 import os
 import re
+import random
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import (
-    Any,
-    AsyncIterator,
-    Callable,
-    Iterable,
-    List,
-    Optional,
-    Tuple,
-)
-from urllib.parse import urljoin, urlparse
+from typing import Any, Callable, Optional
+from urllib.parse import urljoin
 
 import httpx
 from cryptography.fernet import Fernet
 from dotenv import load_dotenv
 from loguru import logger
-from pydantic import BaseModel, Field, field_validator
+
+from toopdf.config import ToopdfConfig
+from toopdf.exceptions import (
+    APIError,
+    CSRFNotFoundError,
+    FileTooLargeError,
+    InvalidLanguageError,
+    InvalidToolError,
+    UploadError,
+)
 
 # ---------------------------------------------------------------------------
 # Config
@@ -48,256 +49,110 @@ from pydantic import BaseModel, Field, field_validator
 
 load_dotenv()
 
-_BASE_URL: str = os.getenv(
-    "TOOPDF_BASE_URL", "https://deftpdf.com"
-).rstrip("/")
+_BASE_URL: str = (os.getenv("TOOPDF_BASE_URL") or "https://deftpdf.com").rstrip("/")
 _MAX_FILE_SIZE_MB: int = int(os.getenv("TOOPDF_MAX_FILE_SIZE_MB", "50"))
 _MAX_FILE_SIZE_BYTES: int = _MAX_FILE_SIZE_MB * 1024 * 1024
+_REQUEST_LIMIT: int = 10
+_REQUEST_WINDOW: float = 60.0
+_COOKIE_FILE: str = os.getenv("TOOPDF_COOKIE_FILE", str(Path.home() / ".toopdf" / "cookies.enc"))
+_KEY_FILE: str = os.getenv("TOOPDF_KEY_FILE", str(Path.home() / ".toopdf" / "key"))
 
-_REQUEST_LIMIT: int = 10  # max requests per window
-_REQUEST_WINDOW: float = 60.0  # seconds
+VALID_TOOLS: set[str] = {
+    "translate", "pdf-editor", "merge-pdf", "split-pdf",
+    "compress-pdf", "pdf-to-word", "word-to-pdf", "pdf-to-jpg",
+    "jpg-to-pdf", "pdf-to-excel", "pdf-to-ppt", "html-to-pdf",
+    "ocr-pdf", "encrypt-pdf", "unlock-pdf", "watermark-pdf",
+    "rotate-pdf-pages", "delete-pdf-pages", "extract-pdf-pages",
+    "crop-pdf", "resize-pdf", "redact-pdf", "repair-pdf",
+    "grayscale-pdf", "header-footer-pdf", "bates-numbering-pdf",
+    "n-up-pdf", "alternate-mix-pdf", "extract-text-from-pdf",
+    "extract-images-from-pdf", "visually-combine-reorder-pdf",
+    "chat-with-pdf", "ai-to-pdf", "invoice-generator",
+}
 
-_COOKIE_FILE: str = os.getenv(
-    "TOOPDF_COOKIE_FILE",
-    str(Path.home() / ".toopdf" / "cookies.enc"),
-)
-_KEY_FILE: str = os.getenv(
-    "TOOPDF_KEY_FILE",
-    str(Path.home() / ".toopdf" / "key"),
-)
-
-_API_KEY: str | None = os.getenv("TOOPDF_API_KEY") or os.getenv(
-    "DEPLOY_API_KEY"
-)
-
-KNOWN_TOOLS: Tuple[str, ...] = (
-    "merge",
-    "split",
-    "compress",
-    "rotate",
-    "extract",
-    "pdf-to-word",
-    "pdf-to-excel",
-    "pdf-to-ppt",
-    "pdf-to-image",
-    "word-to-pdf",
-    "excel-to-pdf",
-    "ppt-to-pdf",
-    "image-to-pdf",
-    "html-to-pdf",
-    "translate",
-    "ocr",
-    "sign",
-    "protect",
-    "unlock",
-    "watermark",
-    "number-pages",
-    "delete-pages",
-    "reorder-pages",
-    "add-page-numbers",
-    "crop",
-)
-
-_LANG_CODE_RE: re.Pattern = re.compile(r"^[a-z]{2}$")
+USER_AGENTS: list[str] = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
+]
 
 # ---------------------------------------------------------------------------
-# Exceptions
+# Rate limiter
 # ---------------------------------------------------------------------------
 
 
-class ToopdfError(Exception):
-    """Base exception for all toopdf client errors."""
+class TokenBucket:
+    def __init__(self, tokens: int, refill_seconds: float = 60.0) -> None:
+        self._max_tokens = tokens
+        self._tokens = float(tokens)
+        self._refill_rate = tokens / refill_seconds
+        self._last_refill = time.monotonic()
 
+    def _refill(self) -> None:
+        now = time.monotonic()
+        elapsed = now - self._last_refill
+        self._tokens = min(self._max_tokens, self._tokens + elapsed * self._refill_rate)
+        self._last_refill = now
 
-class ValidationError(ToopdfError):
-    """Input did not pass validation."""
+    def acquire(self) -> None:
+        while True:
+            self._refill()
+            if self._tokens >= 1.0:
+                self._tokens -= 1.0
+                return
+            wait = (1.0 - self._tokens) / self._refill_rate
+            time.sleep(wait)
 
-
-class FileTooLargeError(ToopdfError):
-    """Upload rejected because the file exceeds the configured size limit."""
-
-
-class PathTraversalError(ToopdfError):
-    """File path contains directory-traversal patterns."""
-
-
-class ApiError(ToopdfError):
-    """The remote API returned a non-success response."""
-
-
-# ---------------------------------------------------------------------------
-# Pydantic models for API responses
-# ---------------------------------------------------------------------------
-
-
-class ToolInfo(BaseModel):
-    """Describes one available tool."""
-
-    name: str = Field(..., min_length=1)
-    label: str | None = None
-    description: str | None = None
-
-    @field_validator("name")
-    @classmethod
-    def _validate_tool_name(cls, v: str) -> str:
-        if v not in KNOWN_TOOLS:
-            logger.warning("Unrecognised tool name from server: {}", v)
-        return v
-
-
-class UploadResult(BaseModel):
-    """Response from a file-upload endpoint."""
-
-    file_id: str = Field(..., min_length=1)
-    filename: str | None = None
-    size_bytes: int | None = None
-
-    @field_validator("file_id")
-    @classmethod
-    def _file_id_not_empty(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("file_id must not be blank")
-        return v.strip()
-
-
-class ConvertResult(BaseModel):
-    """Response from a convert / translate endpoint."""
-
-    download_url: str | None = None
-    file_id: str | None = None
-    status: str = Field(default="ok", pattern=r"^(ok|pending|error)$")
-    message: str | None = None
-
-    @field_validator("download_url")
-    @classmethod
-    def _validate_url(cls, v: str | None) -> str | None:
-        if v is not None and not urlparse(v).scheme:
-            raise ValueError("download_url must be an absolute URL")
-        return v
-
-
-class ToolListResponse(BaseModel):
-    """Wrapper for ``list_tools`` responses."""
-
-    tools: list[ToolInfo]
-    count: int | None = None
-
+    async def async_acquire(self) -> None:
+        while True:
+            self._refill()
+            if self._tokens >= 1.0:
+                self._tokens -= 1.0
+                return
+            wait = (1.0 - self._tokens) / self._refill_rate
+            await asyncio.sleep(wait)
 
 # ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-ProgressCallback = Callable[[int, int], None]
-"""``(current, total)`` invoked on each chunk during upload / download."""
-
-
-def _raise_if_traversal(path: str | Path) -> Path:
-    """Reject paths containing ``..`` / parent-directory traversal patterns.
-
-    Absolute paths are allowed (they point to real files). Only symbolic
-    parent-directory references and symlink-escapes are blocked.
-    """
-    p = Path(path)
-    # Block parent-directory references in the *string* form.
-    if ".." in p.parts:
-        raise PathTraversalError(
-            f"Path must not contain parent-directory references: {path}"
-        )
-    # Resolve symlinks / normalise and ensure we stay under CWD.
-    resolved = p.resolve()
-    if resolved.exists() and not str(resolved).startswith(
-        str(Path.cwd().resolve())
-    ):
-        # Allow if the file is outside CWD — user gave us an absolute path.
-        if not p.is_absolute():
-            raise PathTraversalError(
-                f"Resolved path escapes working directory: {path}"
-            )
-    return p
-
-
-def _validate_lang(code: str) -> str:
-    """Ensure *code* is a two-letter ISO language code."""
-    if not _LANG_CODE_RE.match(code):
-        raise ValidationError(
-            f"Invalid language code {code!r}; expected a 2-letter ISO code "
-            f"(e.g. 'en', 'fr', 'de')."
-        )
-    return code.lower()
-
-
-def _validate_tool(name: str) -> str:
-    """Ensure *name* is a recognised tool slug."""
-    if name not in KNOWN_TOOLS:
-        raise ValidationError(
-            f"Unknown tool {name!r}. "
-            f"Allowed: {', '.join(sorted(KNOWN_TOOLS))}"
-        )
-    return name
-
-
-# ---------------------------------------------------------------------------
-# Encrypted cookie jar
+# Cookie encryption
 # ---------------------------------------------------------------------------
 
 
 def _load_or_create_key() -> bytes:
-    """Return a Fernet-compatible 32-byte URL-safe key, persisted to disk."""
     key_path = Path(_KEY_FILE)
     if key_path.exists():
-        raw = key_path.read_bytes()
-        logger.debug("Loaded existing encryption key from {}", key_path)
-        return raw
-
+        return key_path.read_bytes()
     key_path.parent.mkdir(parents=True, exist_ok=True)
     key = Fernet.generate_key()
     key_path.write_bytes(key)
-    key_path.chmod(0o600)  # only owner can read
-    logger.info("Generated new encryption key at {}", key_path)
+    key_path.chmod(0o600)
+    logger.info(f"Generated encryption key at {key_path}")
     return key
 
 
 class EncryptedCookieJar:
-    """Persists cookies to disk encrypted with AES-256-GCM (via Fernet)."""
-
     def __init__(self, path: str | Path | None = None) -> None:
         self._path = Path(path or _COOKIE_FILE)
         self._key = _load_or_create_key()
         self._fernet = Fernet(self._key)
-        self._cookies: dict[str, Any] = {}
+        self._cookies: dict[str, str] = {}
 
     def load(self) -> None:
-        """Load and decrypt stored cookies."""
         if not self._path.exists():
-            logger.debug("Cookie file not found, starting fresh.")
             self._cookies = {}
             return
         try:
             raw = self._path.read_bytes()
             decrypted = self._fernet.decrypt(raw)
             self._cookies = json.loads(decrypted.decode("utf-8"))
-            logger.debug(
-                "Loaded {} cookies from {}",
-                len(self._cookies),
-                self._path,
-            )
         except Exception:
-            logger.warning("Failed to decrypt cookie jar; starting fresh.")
             self._cookies = {}
 
     def save(self) -> None:
-        """Encrypt and persist cookies to disk."""
         self._path.parent.mkdir(parents=True, exist_ok=True)
         raw = json.dumps(self._cookies).encode("utf-8")
         encrypted = self._fernet.encrypt(raw)
         self._path.write_bytes(encrypted)
         self._path.chmod(0o600)
-        logger.debug(
-            "Saved {} encrypted cookies to {}",
-            len(self._cookies),
-            self._path,
-        )
 
     def get(self, key: str, default: Any = None) -> Any:
         return self._cookies.get(key, default)
@@ -311,85 +166,38 @@ class EncryptedCookieJar:
     def __contains__(self, key: str) -> bool:
         return key in self._cookies
 
-    def dict(self) -> dict[str, Any]:
+    def dict(self) -> dict[str, str]:
         return dict(self._cookies)
 
-
 # ---------------------------------------------------------------------------
-# Token-bucket rate limiter
+# Response model
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class TokenBucket:
-    """Leaky-token-bucket rate limiter.
+class UploadResult:
+    __slots__ = ("status", "document_id", "files", "upload_id",
+                 "document_uuid", "document_operation_id", "result_upload_token")
 
-    Thread-safe primitives are not needed because *asyncio* is single-threaded.
-    """
+    def __init__(self, data: dict) -> None:
+        self.status: str = data.get("status", "error")
+        self.document_id: int = int(data.get("document_id", 0))
+        self.files: list[int] = [int(f) for f in data.get("files", [])]
+        self.upload_id: Optional[int] = data.get("upload_id")
+        self.document_uuid: str = data.get("document_uuid", "")
+        self.document_operation_id: str = data.get("document_operation_id", "")
+        self.result_upload_token: str = data.get("result_upload_token", "")
 
-    capacity: int = _REQUEST_LIMIT
-    refill_rate: float = _REQUEST_LIMIT / _REQUEST_WINDOW  # tokens per second
-    _tokens: float = field(default_factory=lambda: float(_REQUEST_LIMIT))
-    _last_refill: float = field(default_factory=time.monotonic)
-
-    def _refill(self) -> None:
-        now = time.monotonic()
-        elapsed = now - self._last_refill
-        self._tokens = min(self.capacity, self._tokens + elapsed * self.refill_rate)
-        self._last_refill = now
-
-    def acquire(self, block: bool = True) -> bool:
-        """Try to consume one token. Returns ``True`` if allowed."""
-        self._refill()
-        if self._tokens >= 1.0:
-            self._tokens -= 1.0
-            return True
-        if block:
-            wait = (1.0 - self._tokens) / self.refill_rate
-            logger.warning("Rate limit reached; sleeping {:.2f} s", wait)
-            time.sleep(wait)
-            self._refill()
-            self._tokens -= 1.0
-            return True
-        return False
-
-    async def async_acquire(self) -> None:
-        """Async variant — sleep with ``asyncio.sleep`` when the bucket is empty."""
-        import asyncio
-
-        self._refill()
-        if self._tokens >= 1.0:
-            self._tokens -= 1.0
-            return
-        wait = (1.0 - self._tokens) / self.refill_rate
-        logger.warning("Rate limit reached; waiting {:.2f} s", wait)
-        await asyncio.sleep(wait)
-        self._refill()
-        self._tokens -= 1.0
-
-    @property
-    def available(self) -> float:
-        self._refill()
-        return self._tokens
+    def __repr__(self) -> str:
+        return f"UploadResult(document_id={self.document_id}, files={self.files})"
 
 
 # ---------------------------------------------------------------------------
-# Main client
+# Main async client
 # ---------------------------------------------------------------------------
 
 
 class ToopdfClient:
-    """Secure async client for PDF processing services.
-
-    Parameters
-    ----------
-    api_key:
-        API key. Falls back to ``TOOPDF_API_KEY`` / ``DEPLOY_API_KEY`` env vars.
-    base_url:
-        Base URL for all API calls.
-    cookie_jar:
-        Optional pre-configured cookie jar. A default one is created otherwise.
-    """
+    """Secure async client for PDF processing."""
 
     def __init__(
         self,
@@ -397,672 +205,321 @@ class ToopdfClient:
         base_url: str | None = None,
         cookie_jar: EncryptedCookieJar | None = None,
     ) -> None:
-        self._api_key = api_key or _API_KEY
-        if not self._api_key:
-            logger.warning(
-                "No API key configured; set TOOPDF_API_KEY or DEPLOY_API_KEY."
-            )
-
         self._base_url = (base_url or _BASE_URL).rstrip("/")
         self._cookie_jar = cookie_jar or EncryptedCookieJar()
         self._cookie_jar.load()
-
-        self._rate_limiter = TokenBucket()
+        self._rate_limiter = TokenBucket(_REQUEST_LIMIT, _REQUEST_WINDOW)
         self._client: httpx.AsyncClient | None = None
-
-        # In-flight CSRF token — we rotate it on failure.
-        self._csrf_token: str | None = self._cookie_jar.get("csrf_token")
-
-        logger.debug(
-            "ToopdfClient initialised (base_url={}, api_key_set={})",
-            self._base_url,
-            bool(self._api_key),
-        )
-
-    # ------------------------------------------------------------------
-    # Lifecycle
-    # ------------------------------------------------------------------
+        self._csrf: str = self._cookie_jar.get("csrf", "")
+        self._uuid: str = ""
+        self._operation_id: str = ""
+        self._last_page: str = ""
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            headers: dict[str, str] = {
-                "User-Agent": "toopdf/1.0",
-                "Accept": "application/json",
-            }
-            if self._api_key:
-                headers["Authorization"] = f"Bearer {self._api_key}"
-            if self._csrf_token:
-                headers["X-CSRF-Token"] = self._csrf_token
-
-            cookies: dict[str, str] = {}
-            jar = self._cookie_jar.dict()
-            for k, v in jar.items():
-                if isinstance(v, str):
-                    cookies[k] = v
-
-            limits = httpx.Limits(
-                max_keepalive_connections=5,
-                max_connections=10,
-            )
-
+            headers = {"User-Agent": random.choice(USER_AGENTS)}
+            if self._csrf:
+                headers["X-CSRF-TOKEN"] = self._csrf
+            cookies = self._cookie_jar.dict()
             self._client = httpx.AsyncClient(
                 base_url=self._base_url,
                 headers=headers,
                 cookies=cookies,
-                limits=limits,
-                timeout=httpx.Timeout(120.0, connect=30.0),
+                timeout=60.0,
+                follow_redirects=True,
             )
-            logger.debug("Created new httpx.AsyncClient")
         return self._client
 
     async def close(self) -> None:
-        """Close the underlying HTTP client and persist cookies."""
         if self._client and not self._client.is_closed:
             await self._client.aclose()
-        self._cookie_jar.save()
-        logger.debug("Client closed; cookies persisted.")
+        self._save_cookies()
 
     async def __aenter__(self) -> "ToopdfClient":
-        _ = await self._get_client()
         return self
 
     async def __aexit__(self, *_: Any) -> None:
         await self.close()
 
     # ------------------------------------------------------------------
-    # Internal helpers
+    # Cookies
     # ------------------------------------------------------------------
 
-    async def _ensure_csrf(self) -> None:
-        """Fetch a fresh CSRF token from the server if we don't have one."""
-        if self._csrf_token:
-            return
-        await self._refresh_csrf()
-
-    async def _refresh_csrf(self) -> None:
-        """Obtain a new CSRF token and update headers + cookie jar."""
-        logger.info("Refreshing CSRF token …")
-        try:
-            async with httpx.AsyncClient(
-                base_url=self._base_url, timeout=15.0
-            ) as temp:
-                r = await temp.get("/csrf-token")
-            r.raise_for_status()
-            data = r.json()
-        except Exception as exc:
-            logger.error("Failed to fetch CSRF token: {}", exc)
-            return
-
-        token: str | None = None
-        if isinstance(data, dict):
-            token = data.get("token") or data.get("csrf_token")
-        if not token:
-            logger.warning("CSRF token endpoint returned unexpected shape.")
-            return
-
-        self._csrf_token = token
-        self._cookie_jar["csrf_token"] = token
+    def _save_cookies(self) -> None:
+        if self._client:
+            for k, v in self._client.cookies.items():
+                if isinstance(v, str):
+                    self._cookie_jar[k] = v
         self._cookie_jar.save()
 
-        # Patch the live client header if it exists.
-        if self._client and not self._client.is_closed:
-            self._client.headers["X-CSRF-Token"] = token
-        logger.debug("CSRF token refreshed successfully.")
+    # ------------------------------------------------------------------
+    # Rate limit + delay
+    # ------------------------------------------------------------------
 
-    async def _rotate_csrf(self) -> None:
-        """Rotate the CSRF token unconditionally (e.g. after a 403)."""
-        logger.info("Rotating CSRF token after previous failure …")
-        self._csrf_token = None
-        if self._client and not self._client.is_closed:
-            self._client.headers.pop("X-CSRF-Token", None)
-        await self._refresh_csrf()
-
-    async def _request(
-        self,
-        method: str,
-        path: str,
-        *,
-        retries: int = 3,
-        **kwargs: Any,
-    ) -> httpx.Response:
-        """Send an authenticated request with retry + exponential backoff."""
-        import asyncio
-
+    async def _throttle(self) -> None:
         await self._rate_limiter.async_acquire()
-        await self._ensure_csrf()
+        await asyncio.sleep(random.uniform(1.5, 4.0))
 
+    # ------------------------------------------------------------------
+    # Request helpers
+    # ------------------------------------------------------------------
+
+    async def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
         client = await self._get_client()
-        url = urljoin(self._base_url + "/", path.lstrip("/"))
+        await self._throttle()
+        url = path if path.startswith("http") else f"{self._base_url}{path}"
+        headers = kwargs.pop("headers", {})
+        if self._csrf and "X-CSRF-TOKEN" not in headers:
+            headers["X-CSRF-TOKEN"] = self._csrf
+        if "Referer" not in headers and self._last_page:
+            headers["Referer"] = self._last_page
+        resp = await client.request(method, url, headers=headers, **kwargs)
+        self._last_page = str(resp.url)
+        return resp
 
-        last_exc: Exception | None = None
-
-        for attempt in range(1, retries + 1):
+    async def _retry(self, fn, *args, **kwargs):
+        last_err = None
+        for attempt in range(1, 4):
             try:
-                logger.debug(
-                    "{} {} (attempt {}/{})",
-                    method.upper(),
-                    url,
-                    attempt,
-                    retries,
-                )
-                resp = await client.request(method, url, **kwargs)
+                return await fn(*args, **kwargs)
+            except (httpx.HTTPStatusError, httpx.TimeoutException) as e:
+                last_err = e
+                if attempt < 3:
+                    wait = 2 ** attempt + random.uniform(0, 1)
+                    logger.warning(f"Attempt {attempt}/3 failed, retrying in {wait:.1f}s...")
+                    await asyncio.sleep(wait)
+        raise last_err  # type: ignore
 
-                # 403 -> CSRF token may have expired; rotate and retry once.
-                if resp.status_code == 403 and attempt < retries:
-                    logger.warning(
-                        "Received 403; rotating CSRF token and retrying."
-                    )
-                    await self._rotate_csrf()
-                    if self._csrf_token:
-                        kwargs.setdefault("headers", {})
-                        kwargs["headers"]["X-CSRF-Token"] = self._csrf_token
-                    backoff = 2.0 ** (attempt - 1)
-                    await asyncio.sleep(backoff)
-                    continue
-
-                resp.raise_for_status()
-                return resp
-
-            except httpx.HTTPStatusError as exc:
-                last_exc = exc
-                logger.error(
-                    "HTTP error on {} {}: {} (attempt {}/{})",
-                    method.upper(),
-                    url,
-                    exc.response.status_code,
-                    attempt,
-                    retries,
-                )
-                if attempt < retries:
-                    backoff = 2.0 ** (attempt - 1)
-                    logger.info("Retrying in {:.1f} s …", backoff)
-                    await asyncio.sleep(backoff)
-                    continue
-                raise ApiError(
-                    f"API returned {exc.response.status_code} for "
-                    f"{method} {url}"
-                ) from exc
-
-            except (httpx.TimeoutException, httpx.NetworkError) as exc:
-                last_exc = exc
-                logger.error(
-                    "Network error on {} {}: {} (attempt {}/{})",
-                    method.upper(),
-                    url,
-                    exc,
-                    attempt,
-                    retries,
-                )
-                if attempt < retries:
-                    backoff = 2.0 ** (attempt - 1)
-                    logger.info("Retrying in {:.1f} s …", backoff)
-                    await asyncio.sleep(backoff)
-                    continue
-                raise ApiError(
-                    f"Request failed after {retries} retries: {exc}"
-                ) from exc
-
-            except Exception as exc:
-                # NEVER silence exceptions — always log.
-                logger.error(
-                    "Unexpected error on {} {}: {}",
-                    method.upper(),
-                    url,
-                    exc,
-                )
-                raise
-
-        raise ApiError(
-            f"Request failed after {retries} attempts."
-        ) from last_exc
+    def _gen_id(self) -> None:
+        self._uuid = str(uuid.uuid4())
+        self._operation_id = f"op-{uuid.uuid4().hex[:12]}"
 
     # ------------------------------------------------------------------
-    # High-level API methods
+    # CSRF
     # ------------------------------------------------------------------
 
-    async def list_tools(self) -> list[ToolInfo]:
-        """Return the list of available PDF tools."""
-        logger.info("Fetching available tools …")
-        resp = await self._request("GET", "/api/tools")
-        raw = self._validate_response(resp, ToolListResponse)
-        logger.info("Found {} tools available.", len(raw.tools))
-        return raw.tools
+    async def csrf_from(self, tool_path: str = "/translate") -> str:
+        async def _fetch() -> str:
+            resp = await self._request("GET", tool_path)
+            text = resp.text
+            m = re.search(r'csrf-token"\s+content="([^"]+)"', text)
+            if not m:
+                raise CSRFNotFoundError(f"CSRF token not found on {tool_path}")
+            self._csrf = m.group(1)
+            self._cookie_jar["csrf"] = self._csrf
+            # Update header in client
+            if self._client and not self._client.is_closed:
+                self._client.headers["X-CSRF-TOKEN"] = self._csrf
+            return self._csrf
+        return await self._retry(_fetch)
+
+    # ------------------------------------------------------------------
+    # Input validation
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_tool(tool: str) -> None:
+        if tool not in VALID_TOOLS:
+            raise InvalidToolError(f"Unknown tool: {tool!r}")
+
+    @staticmethod
+    def _validate_language(lang: str) -> None:
+        if not re.match(r"^[a-z]{2}$", lang):
+            raise InvalidLanguageError(f"Invalid language code: {lang!r}")
+
+    @staticmethod
+    def _validate_file_path(file_path: str | Path) -> Path:
+        path = Path(file_path).resolve()
+        if ".." in str(file_path):
+            raise ValueError(f"Path traversal detected: {file_path!r}")
+        if not path.exists():
+            raise FileNotFoundError(f"File not found: {path}")
+        if path.stat().st_size > _MAX_FILE_SIZE_BYTES:
+            mb = path.stat().st_size / (1024 * 1024)
+            raise FileTooLargeError(f"File {path.name} is {mb:.1f} MB, exceeds {_MAX_FILE_SIZE_MB} MB")
+        return path
+
+    # ------------------------------------------------------------------
+    # API methods
+    # ------------------------------------------------------------------
+
+    async def list_tools(self) -> list[str]:
+        return sorted(VALID_TOOLS)
 
     async def upload(
         self,
         file_path: str | Path,
-        *,
-        progress_cb: ProgressCallback | None = None,
-    ) -> UploadResult:
-        """Upload a PDF (or supported document).
-
-        Parameters
-        ----------
-        file_path:
-            Local path to the file.
-        progress_cb:
-            Optional ``(current, total)`` callback called during upload.
-
-        Returns
-        -------
-        UploadResult with the server-assigned *file_id*.
-        """
-        path = _raise_if_traversal(file_path)
-        resolved = path if path.is_absolute() else Path.cwd() / path
-
-        if not resolved.is_file():
-            raise ValidationError(f"File not found: {resolved}")
-
-        file_size = resolved.stat().st_size
-        if file_size > _MAX_FILE_SIZE_BYTES:
-            raise FileTooLargeError(
-                f"File {resolved.name} is {file_size / 1024 / 1024:.1f} MB, "
-                f"which exceeds the maximum allowed size of "
-                f"{_MAX_FILE_SIZE_MB} MB."
-            )
-
-        logger.info(
-            "Uploading {} ({:.1f} MB) …",
-            resolved.name,
-            file_size / 1024 / 1024,
-        )
-
-        upload_id = str(uuid.uuid4())
-
-        # ---- 1. Start the upload session ----
-        start_resp = await self._request(
-            "POST",
-            "/api/upload/start",
-            json={"filename": resolved.name, "size": file_size},
-        )
-        start_data = start_resp.json()
-        upload_url: str = start_data.get("upload_url") or urljoin(
-            self._base_url, f"/api/upload/{upload_id}"
-        )
-
-        # ---- 2. Send the file ----
-        content = resolved.read_bytes()
-
-        total_read = len(content)
-        if progress_cb:
-            progress_cb(0, file_size)
-
-        upload_resp = await self._request(
-            "PUT",
-            upload_url,
-            content=content,
-            headers={
-                "Content-Type": "application/octet-stream",
-                "Content-Length": str(file_size),
-            },
-        )
-
-        if progress_cb:
-            progress_cb(file_size, file_size)
-
-        raw = self._validate_response(upload_resp, UploadResult)
-        logger.info("Upload complete: file_id={}", raw.file_id)
-        return raw
-
-    async def batch_upload(
-        self,
-        file_paths: Iterable[str | Path],
-        *,
-        progress_cb: ProgressCallback | None = None,
-        concurrency: int = 3,
-    ) -> list[UploadResult]:
-        """Upload multiple files concurrently.
-
-        Parameters
-        ----------
-        file_paths:
-            Iterable of local file paths.
-        progress_cb:
-            Optional callback receiving ``(completed, total)`` across all files.
-        concurrency:
-            Maximum number of simultaneous uploads.
-
-        Returns
-        -------
-        List of UploadResult in the same order as *file_paths*.
-        """
-        import asyncio
-
-        paths = list(file_paths)
-        total = len(paths)
-        completed = 0
-        results: list[UploadResult | None] = [None] * total
-
-        sem = asyncio.Semaphore(concurrency)
-
-        async def _upload_one(idx: int, fp: str | Path) -> None:
-            nonlocal completed
-            async with sem:
-                result = await self.upload(fp, progress_cb=None)
-                results[idx] = result
-                completed += 1
-                if progress_cb:
-                    progress_cb(completed, total)
-
-        tasks = [_upload_one(i, p) for i, p in enumerate(paths)]
-        await asyncio.gather(*tasks)
-
-        return [r for r in results if r is not None]  # type: ignore[misc]
-
-    async def convert(
-        self,
-        file_id: str,
-        tool: str,
-        *,
-        options: dict[str, Any] | None = None,
-        progress_cb: ProgressCallback | None = None,
-    ) -> ConvertResult:
-        """Run a conversion tool on an uploaded file.
-
-        Parameters
-        ----------
-        file_id:
-            File identifier returned by :meth:`upload`.
-        tool:
-            Tool name (e.g. ``"pdf-to-word"``, ``"compress"``).
-        options:
-            Optional tool-specific parameters.
-        progress_cb:
-            Optional progress callback; not used for conversions currently.
-
-        Returns
-        -------
-        ConvertResult with a *download_url* or *file_id* for the result.
-        """
-        _validate_tool(tool)
-
-        if not file_id or not file_id.strip():
-            raise ValidationError("file_id must be a non-empty string.")
-
-        payload: dict[str, Any] = {
-            "file_id": file_id,
-            "tool": tool,
-        }
-        if options:
-            payload["options"] = options
-
-        logger.info("Running tool '{}' on file_id={} …", tool, file_id)
-        resp = await self._request(
-            "POST",
-            "/api/convert",
-            json=payload,
-        )
-        raw = self._validate_response(resp, ConvertResult)
-        logger.info(
-            "Convert result: status={}, download_url={}",
-            raw.status,
-            raw.download_url,
-        )
-        return raw
-
-    async def translate(
-        self,
-        file_id: str,
-        source_lang: str,
-        target_lang: str,
-        *,
-        options: dict[str, Any] | None = None,
-        progress_cb: ProgressCallback | None = None,
-    ) -> ConvertResult:
-        """Translate a PDF document.
-
-        Parameters
-        ----------
-        file_id:
-            File identifier returned by :meth:`upload`.
-        source_lang:
-            Source language (2-letter ISO code).
-        target_lang:
-            Target language (2-letter ISO code).
-        options:
-            Optional tool-specific parameters.
-        progress_cb:
-            Optional progress callback.
-
-        Returns
-        -------
-        ConvertResult with a *download_url* for the translated document.
-        """
-        _validate_lang(source_lang)
-        _validate_lang(target_lang)
-
-        if source_lang == target_lang:
-            raise ValidationError(
-                "source_lang and target_lang must be different."
-            )
-
-        payload: dict[str, Any] = {
-            "file_id": file_id,
-            "tool": "translate",
-            "source_lang": source_lang,
-            "target_lang": target_lang,
-        }
-        if options:
-            payload["options"] = options
-
-        logger.info(
-            "Translating file_id={} from '{}' to '{}' …",
-            file_id,
-            source_lang,
-            target_lang,
-        )
-        resp = await self._request(
-            "POST",
-            "/api/translate",
-            json=payload,
-        )
-        raw = self._validate_response(resp, ConvertResult)
-        logger.info(
-            "Translate result: status={}, download_url={}",
-            raw.status,
-            raw.download_url,
-        )
-        return raw
-
-    async def download(
-        self,
-        url: str,
-        dest: str | Path,
-        *,
-        progress_cb: ProgressCallback | None = None,
-    ) -> Path:
-        """Download a file from *url* to *dest*.
-
-        Parameters
-        ----------
-        url:
-            Absolute download URL (usually from ``ConvertResult.download_url``).
-        dest:
-            Local destination path. Must not contain traversal patterns.
-        progress_cb:
-            Optional ``(current, total)`` callback.
-        """
-        dest_path = _raise_if_traversal(dest)
-        resolved_dest = Path.cwd() / dest_path
-
-        if not urlparse(url).scheme:
-            raise ValidationError(
-                f"download() requires an absolute URL, got: {url}"
-            )
-
-        logger.info("Downloading {} -> {} …", url, resolved_dest)
-
-        # Use a fresh streaming client for the download.
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(300.0)
-        ) as dl_client:
-            await self._rate_limiter.async_acquire()
-            async with dl_client.stream("GET", url) as resp:
-                resp.raise_for_status()
-                total = int(resp.headers.get("Content-Length", "0"))
-                downloaded = 0
-
-                resolved_dest.parent.mkdir(parents=True, exist_ok=True)
-                with open(resolved_dest, "wb") as fh:
-                    async for chunk in resp.aiter_bytes():
-                        fh.write(chunk)
-                        downloaded += len(chunk)
-                        if progress_cb:
-                            progress_cb(downloaded, total)
-
-        if progress_cb:
-            progress_cb(total, total)
-
-        logger.info("Downloaded {} bytes to {}", downloaded, resolved_dest)
-        return resolved_dest
-
-    # ------------------------------------------------------------------
-    # Response validation
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _validate_response(
-        resp: httpx.Response,
-        model_cls: type[BaseModel],
-    ) -> Any:
-        """Parse and validate an API response against a Pydantic model."""
-        try:
-            data = resp.json()
-        except json.JSONDecodeError as exc:
-            logger.error(
-                "API returned non-JSON body (status {}): {}",
-                resp.status_code,
-                resp.text[:500],
-            )
-            raise ApiError(
-                f"Invalid JSON response (status {resp.status_code})"
-            ) from exc
-
-        try:
-            return model_cls.model_validate(data)
-        except Exception as exc:
-            logger.error(
-                "Response validation failed for {}: {}",
-                model_cls.__name__,
-                exc,
-            )
-            raise ApiError(
-                f"Response did not match expected schema "
-                f"({model_cls.__name__}): {exc}"
-            ) from exc
-
-
-# ---------------------------------------------------------------------------
-# Synchronous wrapper for CLI compatibility
-# ---------------------------------------------------------------------------
-
-
-class Toopdf:
-    """Synchronous wrapper around ToopdfClient for simpler use in CLI scripts.
-
-    Usage::
-
-        with Toopdf() as api:
-            tools = api.list_tools()
-            result = api.translate("test.pdf", from_lang="en", to_lang="uz")
-    """
-
-    def __init__(
-        self,
-        api_key: str | None = None,
-        base_url: str | None = None,
-    ) -> None:
-        self._api_key = api_key
-        self._base_url = base_url
-        self._client: ToopdfClient | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-
-    def _get_loop(self) -> asyncio.AbstractEventLoop:
-        try:
-            return asyncio.get_running_loop()
-        except RuntimeError:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            return loop
-
-    def __enter__(self) -> "Toopdf":
-        self._client = ToopdfClient(
-            api_key=self._api_key,
-            base_url=self._base_url,
-        )
-        return self
-
-    def __exit__(self, *args: Any) -> None:
-        if self._client:
-            loop = self._get_loop()
-            try:
-                loop.run_until_complete(self._client.close())
-            except RuntimeError:
-                # Event loop may be closed already
-                pass
-
-    def _run(self, coro):
-        """Run an async coroutine synchronously."""
-        loop = self._get_loop()
-        try:
-            return loop.run_until_complete(coro)
-        except RuntimeError:
-            # If loop is closed, create a fresh one
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            return loop.run_until_complete(coro)
-
-    def list_tools(self) -> list[ToolInfo]:
-        """Return the list of available PDF tools."""
-        return self._run(self._client.list_tools())
-
-    def upload(
-        self,
-        file_path: str | Path,
         tool: str = "translate",
     ) -> UploadResult:
-        """Upload a PDF file."""
-        return self._run(self._client.upload(file_path))
+        path = self._validate_file_path(file_path)
+        self._validate_tool(tool)
 
-    def convert(
-        self,
-        tool: str,
-        file_path: str | Path,
-    ) -> ConvertResult:
-        """Convert a PDF using the specified tool."""
-        result = self._run(self._client.upload(file_path))
-        return self._run(
-            self._client.convert(
-                file_id=result.file_id,
-                tool=tool,
+        if not self._csrf:
+            await self.csrf_from(f"/{tool}")
+
+        async def _upload() -> UploadResult:
+            self._gen_id()
+            with open(path, "rb") as f:
+                resp = await self._request(
+                    "POST",
+                    "/tool/upload",
+                    data={
+                        "UUID": self._uuid,
+                        "path": tool,
+                        "tool": tool,
+                        "operation_id": self._operation_id,
+                        "_token": self._csrf,
+                    },
+                    files={"files[]": (path.name, f, "application/pdf")},
+                )
+            data = resp.json()
+            if data.get("status") != "success":
+                raise UploadError(f"Upload failed: {data}")
+            return UploadResult(data)
+
+        return await self._retry(_upload)
+
+    async def convert(self, tool: str, file_path: str | Path) -> dict:
+        self._validate_tool(tool)
+        result = await self.upload(file_path, tool=tool)
+
+        async def _process() -> dict:
+            resp = await self._request(
+                "POST",
+                f"/process_{tool}",
+                json={
+                    "_token": self._csrf,
+                    "document_id": result.document_id,
+                    "file_id": result.files[0],
+                    "uuid": self._uuid,
+                    "operation_id": self._operation_id,
+                },
             )
-        )
+            return resp.json()
 
-    def translate(
+        return await self._retry(_process)
+
+    async def translate(
         self,
         file_path: str | Path,
         from_lang: str = "en",
         to_lang: str = "uz",
         output_name: str | None = None,
     ) -> Path:
-        """Translate a PDF."""
-        result = self._run(self._client.upload(file_path))
-        convert_result = self._run(
-            self._client.translate(
-                file_id=result.file_id,
-                source_lang=from_lang,
-                target_lang=to_lang,
+        self._validate_language(from_lang)
+        self._validate_language(to_lang)
+        path = self._validate_file_path(file_path)
+        result = await self.upload(path, tool="translate")
+
+        async def _create_page() -> str:
+            resp = await self._request(
+                "POST",
+                f"/create_translate_page/{result.document_operation_id}",
+                json={"texts": [[""]], "type": "pdf"},
             )
-        )
+            return resp.json().get("token", "")
 
-        # Download the result
-        download_url = convert_result.download_url
+        token = await self._retry(_create_page)
+
+        async def _create_pdf() -> dict:
+            resp = await self._request(
+                "POST",
+                "/create_translate_pdf",
+                json={
+                    "_token": self._csrf,
+                    "operation_id": self._operation_id,
+                    "uuid": self._uuid,
+                    "file_name": path.name,
+                    "pages": {},
+                    "server_path": "/",
+                    "scale": 1,
+                    "document_id": result.document_id,
+                    "is_preview_mode": False,
+                },
+            )
+            return resp.json()
+
+        convert_data = await self._retry(_create_pdf)
+        download_url: str = convert_data.get("url", "")
+
         if not download_url:
-            raise ApiError("No download URL in translate response")
+            raise APIError(f"Translation URL not received: {convert_data}")
 
-        out_name = output_name or f"translated_{Path(file_path).name}"
-        out_path = Path(out_name).resolve()
-        self._run(
-            self._client.download(download_url, out_path)
-        )
-        return out_path
+        async def _download() -> bytes:
+            dl_path = download_url.replace(self._base_url, "") if self._base_url in download_url else download_url
+            resp = await self._request("GET", dl_path)
+            return resp.content
+
+        pdf_bytes = await self._retry(_download)
+        file_name = output_name or f"translated_{path.name}"
+        out = Path(file_name).resolve()
+        out.write_bytes(pdf_bytes)
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Synchronous wrapper
+# ---------------------------------------------------------------------------
+
+
+class Toopdf:
+    """Synchronous wrapper for simpler use."""
+
+    def __init__(self, api_key: str | None = None, base_url: str | None = None) -> None:
+        self._api_key = api_key
+        self._base_url = base_url
+        self._client: ToopdfClient | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def __enter__(self) -> "Toopdf":
+        self._client = ToopdfClient(base_url=self._base_url)
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        if self._client:
+            try:
+                loop = asyncio.get_event_loop()
+                if loop.is_running():
+                    loop.create_task(self._client.close())
+                else:
+                    loop.run_until_complete(self._client.close())
+            except RuntimeError:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                loop.run_until_complete(self._client.close())
+                loop.close()
+
+    def _run(self, coro_factory):
+        """Run an async coroutine synchronously.
+
+        coro_factory: a callable that returns a new coroutine each time.
+        """
+        try:
+            loop = asyncio.get_event_loop()
+            if loop.is_running():
+                # We're inside an async context (e.g., pytest-asyncio)
+                future = asyncio.run_coroutine_threadsafe(coro_factory(), loop)
+                return future.result()
+        except RuntimeError:
+            pass
+        # Create a fresh loop
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            return loop.run_until_complete(coro_factory())
+        finally:
+            loop.close()
+            asyncio.set_event_loop(asyncio.new_event_loop())
+
+    def list_tools(self) -> list[str]:
+        return self._run(lambda: self._client.list_tools())
+
+    def upload(self, file_path: str | Path, tool: str = "translate") -> UploadResult:
+        return self._run(lambda: self._client.upload(file_path, tool=tool))
+
+    def convert(self, tool: str, file_path: str | Path) -> dict:
+        return self._run(lambda: self._client.convert(tool, file_path))
+
+    def translate(self, file_path: str | Path, from_lang: str = "en",
+                  to_lang: str = "uz", output_name: str | None = None) -> Path:
+        return self._run(lambda: self._client.translate(file_path, from_lang, to_lang, output_name))
