@@ -4,6 +4,24 @@ Brauzersiz PDF bilan ishlash vositasi. Terminal va Telegram orqali PDF tarjima, 
 
 > 💡 **Barcha vositalar bepul!** Hech qanday to'lov yoki obuna talab qilinmaydi. PDF bilan bog'liq barcha amallarni tekin bajaring.
 
+## 🌐 Web interfeys (Streamlit)
+
+Brauzer orqali ishlash uchun:
+
+**[Streamlit Community Cloud](https://toopdf.streamlit.app)** (kelajakda)
+
+Yoki local ishga tushirish:
+```bash
+pip install streamlit toopdf
+streamlit run app.py
+```
+
+Web interfeysda:
+1. PDF fayl yuklang
+2. Vositani tanlang
+3. "Ishga tushirish" tugmasini bosing
+4. Natijani yuklab oling
+
 ## Imkoniyatlar
 
 - **30+ PDF vosita** — tarjima, konvertatsiya, merge, split, OCR, watermark, encrypt/unlock

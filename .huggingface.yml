@@ -1,0 +1,15 @@
+---
+title: Toopdf
+emoji: 📄
+colorFrom: indigo
+colorTo: indigo
+sdk: streamlit
+sdk_version: "1.28.0"
+app_file: app.py
+pinned: false
+license: mit
+---
+
+# Toopdf — PDF vositalari
+
+Brauzer orqali PDF tarjima, konvertatsiya va boshqa amallar.
