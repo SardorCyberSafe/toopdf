@@ -1,26 +1,83 @@
-# Toopdf
+# Toopdf CLI
 
-Brauzersiz PDF bilan ishlash vositasi. Terminal va Telegram orqali PDF tarjima, konvertatsiya va boshqa amallar.
+**To'liq CLI** PDF bilan ishlash vositasi — brauzer, server yoki qo'shimcha ilovasiz. Terminal va Telegram orqali PDF tarjima, konvertatsiya va boshqa amallar.
 
 > 💡 **Barcha vositalar bepul!** Hech qanday to'lov yoki obuna talab qilinmaydi. PDF bilan bog'liq barcha amallarni tekin bajaring.
+>
+> ⚠️ Streamlit web interfeysi butunlay olib tashlandi — loyiha endi **faqat CLI** sifatida ishlaydi.
 
-## 🌐 Web interfeys (Streamlit)
+## 🚀 Tez o'rnatish va ishga tushirish (Linux / macOS / Windows)
 
-Brauzer orqali ishlash uchun:
+Talab: **Python 3.10+** (`python3 --version` bilan tekshiring). Quyidagi 3 usuldan birini tanlang — uddasi ham bir xil `toopdf` buyrug'ini beradi.
 
-**[Streamlit Community Cloud](https://toopdf.streamlit.app)** (kelajakda)
+### Usul 1 — GitHub'dan `git clone` qilib (eng batafsil yo'l, barcha OS lar)
 
-Yoki local ishga tushirish:
+**1-qadam. Repo'ni klonlang:**
 ```bash
-pip install streamlit toopdf
-streamlit run app.py
+git clone https://github.com/toopdf/toopdf.git
+cd toopdf
+```
+> Git o'rnatilmagan bo'lsa: [git-scm.com/downloads](https://git-scm.com/downloads) — yoki GitHub sahifasida green **"Code" → "Download ZIP"** tugmasini bosib, ZIP ni ochib, papkaga `cd` qiling.
+
+**2-qadam. Virtual muhit yarating (tavsiya, majburiy emas):**
+```bash
+# Linux / macOS
+python3 -m venv .venv && source .venv/bin/activate
+
+# Windows (CMD)
+py -m venv .venv && .venv\Scripts\activate.bat
+
+# Windows (PowerShell)
+py -m venv .venv && .venv\Scripts\Activate.ps1
 ```
 
-Web interfeysda:
-1. PDF fayl yuklang
-2. Vositani tanlang
-3. "Ishga tushirish" tugmasini bosing
-4. Natijani yuklab oling
+**3-qadam. O'rnating:**
+```bash
+pip install -e .
+```
+
+**4-qadam. Ishga tushiring:**
+```bash
+toopdf --help                              # yordam
+toopdf list-tools                          # mavjud vositalar ro'yxati
+toopdf translate hujjat.pdf --from en --to uz   # birinchi tarjima!
+```
+
+> O'rnatmasdan ham ishga tushirish mumkin (repo papkasida turganda):
+> ```bash
+> pip install -r requirements.txt
+> python -m toopdf --help
+> ```
+
+Agar `toopdf: command not found` chiqsa — 2-qadamdagi virtual muhit faollashmagan, uni qayta aktivlashtiring yoki `python -m toopdf --help` deb ishlatib ko'ring.
+
+### Usul 2 — PyPI dan pip/pipx orqali (eng tez)
+
+```bash
+pipx install toopdf        # eng toza usul (tizimni ifloslamaydi)
+# yoki
+pip install toopdf         # oddiy pip
+```
+
+### Usul 3 — Bir qatorli skript (repo klonlangan holda, hamma narsani avtomat qiladi)
+
+```bash
+# Linux / macOS
+bash install.sh
+
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+Skript avtomatik: Python versiyasini tekshiradi → virtualenv yaratadi → `toopdf` ni PATH'ga qo'yadi. Tizimga hech narsa zarar yetkazmaydi.
+
+### ✅ O'rnatish to'g'ri bo'lganini tekshirish
+
+```bash
+toopdf --version    # toopdf version 0.4.x chiqishi kerak
+which toopdf        # Linux/macOS — yo'lni ko'rsatadi
+where toopdf        # Windows — yo'lni ko'rsatadi
+```
 
 ## Imkoniyatlar
 
@@ -31,23 +88,28 @@ Web interfeysda:
 - **Stealth** — brauzerdek soxta headerlar, delay, cookie saqlash
 - **Xavfsiz** — input validatsiya, rate limiting, shifrlangan cookie'lar
 
-## O'rnatish
+## O'rnatish (batafsil)
 
 ```bash
-# CLI uchun
-pip install toopdf
+# CLI uchun (Linux, macOS, Windows — bir xil)
+pip install toopdf          # yoki: pipx install toopdf
 
 # Telegram bot bilan
-pip install toopdf[bot]
+pip install "toopdf[bot]"
+
+# Kod tahlildan (repo ichida)
+pip install -e ".[dev]"
 ```
+
+`pyproject.toml` da `[project.scripts]` orqali `toopdf` va `toopdf-bot` buyruqlari avtomatik yaratiladi — bu kod bitta joyda ishga tushsa, u hamma OS da (Linux/macOS/Windows) bir xil ishlaydi.
 
 ## Ishlatish
 
-### 1. 📋 CLI orqali
+### 1. 📋 CLI orqali (asosiy interfeys)
 
 ```bash
 # Vositalar ro'yxati
-toopdf list
+toopdf list-tools
 
 # PDF tarjima (en → uz)
 toopdf translate test.pdf --from en --to uz
@@ -184,18 +246,23 @@ toopdf/
 ├── src/
 │   └── toopdf/
 │       ├── __init__.py      # Paket init
-│       ├── bot.py            # Telegram bot
-│       ├── cli.py            # CLI interfeys (typer)
+│       ├── __main__.py       # python -m toopdf (o'rnatmasdan ishga tushirish)
+│       ├── bot.py            # Telegram bot (ixtiyoriy)
+│       ├── cli.py            # CLI interfeys (typer) — ASOSIY KIRISH NOKTI
 │       ├── client.py         # Asosiy kutubxona (httpx)
-│       ├── config.py         # Konfiguratsiya (pydantic)
+│       ├── config.py         # Konfiguratsiya
 │       └── exceptions.py     # Xatolik klasslari
 ├── tests/
 │   ├── conftest.py           # Pytest fixture'lar
 │   ├── test_client.py        # Client testlari
 │   └── test_cli.py           # CLI testlari
-├── pyproject.toml
+├── install.sh                # Linux/macOS bir qatorli o'rnatuvchi
+├── install.ps1               # Windows bir qatorli o'rnatuvchi
+├── pyproject.toml            # [project.scripts] → toopdf, toopdf-bot
 └── README.md
 ```
+
+Eslatma: avvalgi `app.py` (Streamlit) va `.streamlit/` o'chirildi — loyiha endi sof CLI.
 
 ## Testlar
 

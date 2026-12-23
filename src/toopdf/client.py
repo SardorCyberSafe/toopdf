@@ -500,7 +500,7 @@ class Toopdf:
         self._base_url = base_url
         self._client: ToopdfClient | None = None
         # Dedicated event loop + thread: avoids "no current event loop"
-        # deprecation warnings and works safely inside Streamlit/async hosts.
+        # deprecation warnings and works safely inside async hosts.
         self._loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
         self._thread: threading.Thread | None = None
 
