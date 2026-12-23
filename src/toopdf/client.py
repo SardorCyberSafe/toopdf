@@ -21,6 +21,7 @@ import json
 import os
 import re
 import random
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -52,8 +53,12 @@ load_dotenv()
 _BASE_URL: str = (os.getenv("TOOPDF_BASE_URL") or "https://deftpdf.com").rstrip("/")
 _MAX_FILE_SIZE_MB: int = int(os.getenv("TOOPDF_MAX_FILE_SIZE_MB", "50"))
 _MAX_FILE_SIZE_BYTES: int = _MAX_FILE_SIZE_MB * 1024 * 1024
-_REQUEST_LIMIT: int = 10
-_REQUEST_WINDOW: float = 60.0
+# Rate limiting: only kicks in on bursts; normal single operations pass instantly.
+_REQUEST_LIMIT: int = int(os.getenv("TOOPDF_RATE_LIMIT", "30"))
+_REQUEST_WINDOW: float = float(os.getenv("TOOPDF_RATE_WINDOW", "60"))
+# Artificial human-like delay between requests. Default 0 for speed;
+# set TOOPDF_HUMAN_DELAY=1 to re-enable (anti-detection mode).
+_HUMAN_DELAY: float = float(os.getenv("TOOPDF_HUMAN_DELAY", "0"))
 _COOKIE_FILE: str = os.getenv("TOOPDF_COOKIE_FILE", str(Path.home() / ".toopdf" / "cookies.enc"))
 _KEY_FILE: str = os.getenv("TOOPDF_KEY_FILE", str(Path.home() / ".toopdf" / "key"))
 
@@ -144,7 +149,8 @@ class EncryptedCookieJar:
             raw = self._path.read_bytes()
             decrypted = self._fernet.decrypt(raw)
             self._cookies = json.loads(decrypted.decode("utf-8"))
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"Could not load cookie store ({exc}); starting fresh")
             self._cookies = {}
 
     def save(self) -> None:
@@ -268,8 +274,12 @@ class ToopdfClient:
     # ------------------------------------------------------------------
 
     async def _throttle(self) -> None:
+        # Rate limiter only blocks on bursts (protects against accidental spam).
         await self._rate_limiter.async_acquire()
-        await asyncio.sleep(random.uniform(1.5, 4.0))
+        # Human-like delay is opt-in (TOOPDF_HUMAN_DELAY=1); disabled by default
+        # so normal operations run at full network speed.
+        if _HUMAN_DELAY > 0:
+            await asyncio.sleep(random.uniform(0.3, 1.0) * _HUMAN_DELAY)
 
     # ------------------------------------------------------------------
     # Request helpers
@@ -370,19 +380,21 @@ class ToopdfClient:
 
         async def _upload() -> UploadResult:
             self._gen_id()
-            with open(path, "rb") as f:
-                resp = await self._request(
-                    "POST",
-                    "/tool/upload",
-                    data={
-                        "UUID": self._uuid,
-                        "path": tool,
-                        "tool": tool,
-                        "operation_id": self._operation_id,
-                        "_token": self._csrf,
-                    },
-                    files={"files[]": (path.name, f, "application/pdf")},
-                )
+            # Read once into memory so retries reuse the payload instead of a
+            # closed file handle (the old code silently broke retry uploads).
+            file_bytes = path.read_bytes()
+            resp = await self._request(
+                "POST",
+                "/tool/upload",
+                data={
+                    "UUID": self._uuid,
+                    "path": tool,
+                    "tool": tool,
+                    "operation_id": self._operation_id,
+                    "_token": self._csrf,
+                },
+                files={"files[]": (path.name, file_bytes, "application/pdf")},
+            )
             data = resp.json()
             if data.get("status") != "success":
                 raise UploadError(f"Upload failed: {data}")
@@ -487,47 +499,37 @@ class Toopdf:
         self._api_key = api_key
         self._base_url = base_url
         self._client: ToopdfClient | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
+        # Dedicated event loop + thread: avoids "no current event loop"
+        # deprecation warnings and works safely inside Streamlit/async hosts.
+        self._loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
+        self._thread: threading.Thread | None = None
+
+    def _ensure_thread(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(
+                target=self._loop.run_forever, daemon=True, name="toopdf-loop"
+            )
+            self._thread.start()
 
     def __enter__(self) -> "Toopdf":
         self._client = ToopdfClient(base_url=self._base_url)
+        self._ensure_thread()
         return self
 
     def __exit__(self, *args: Any) -> None:
         if self._client:
+            fut = asyncio.run_coroutine_threadsafe(self._client.close(), self._loop)
             try:
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    loop.create_task(self._client.close())
-                else:
-                    loop.run_until_complete(self._client.close())
-            except RuntimeError:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                loop.run_until_complete(self._client.close())
-                loop.close()
+                fut.result(timeout=30)
+            except Exception as exc:  # noqa: BLE001 — closing must never raise
+                logger.warning(f"Error while closing client: {exc}")
+        self._loop.call_soon_threadsafe(self._loop.stop)
 
     def _run(self, coro_factory):
-        """Run an async coroutine synchronously.
-
-        coro_factory: a callable that returns a new coroutine each time.
-        """
-        try:
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                # We're inside an async context (e.g., pytest-asyncio)
-                future = asyncio.run_coroutine_threadsafe(coro_factory(), loop)
-                return future.result()
-        except RuntimeError:
-            pass
-        # Create a fresh loop
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            return loop.run_until_complete(coro_factory())
-        finally:
-            loop.close()
-            asyncio.set_event_loop(asyncio.new_event_loop())
+        """Run an async coroutine synchronously on the dedicated loop thread."""
+        self._ensure_thread()
+        future = asyncio.run_coroutine_threadsafe(coro_factory(), self._loop)
+        return future.result()
 
     def list_tools(self) -> list[str]:
         return self._run(lambda: self._client.list_tools())
