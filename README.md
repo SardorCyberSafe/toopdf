@@ -6,28 +6,60 @@
 >
 > ⚠️ Streamlit web interfeysi butunlay olib tashlandi — loyiha endi **faqat CLI** sifatida ishlaydi.
 
-## 🚀 Tez o'rnatish (Linux / macOS / Windows)
+## 🚀 Tez o'rnatish va ishga tushirish (Linux / macOS / Windows)
 
-### Usul 1 — pip (barcha OS lar uchun, tavsiya etiladi)
+Talab: **Python 3.10+** (`python3 --version` bilan tekshiring). Quyidagi 3 usuldan birini tanlang — uddasi ham bir xil `toopdf` buyrug'ini beradi.
 
+### Usul 1 — GitHub'dan `git clone` qilib (eng batafsil yo'l, barcha OS lar)
+
+**1-qadam. Repo'ni klonlang:**
 ```bash
-# Python 3.10+ kerak
-pipx install toopdf        # eng toza usul (tizemni ifloslamaydi)
-# yoki
-pip install toopdf         # oddiy pip
-# yoki lokaldagi koddan
-git clone https://github.com/toopdf/toopdf && cd toopdf
+git clone https://github.com/toopdf/toopdf.git
+cd toopdf
+```
+> Git o'rnatilmagan bo'lsa: [git-scm.com/downloads](https://git-scm.com/downloads) — yoki GitHub sahifasida green **"Code" → "Download ZIP"** tugmasini bosib, ZIP ni ochib, papkaga `cd` qiling.
+
+**2-qadam. Virtual muhit yarating (tavsiya, majburiy emas):**
+```bash
+# Linux / macOS
+python3 -m venv .venv && source .venv/bin/activate
+
+# Windows (CMD)
+py -m venv .venv && .venv\Scripts\activate.bat
+
+# Windows (PowerShell)
+py -m venv .venv && .venv\Scripts\Activate.ps1
+```
+
+**3-qadam. O'rnating:**
+```bash
 pip install -e .
 ```
 
-O'rnatgach, hamma joyda bitta buyruq ishlaydi:
-
+**4-qadam. Ishga tushiring:**
 ```bash
-toopdf --help
-toopdf translate hujjat.pdf --from en --to uz
+toopdf --help                              # yordam
+toopdf list-tools                          # mavjud vositalar ro'yxati
+toopdf translate hujjat.pdf --from en --to uz   # birinchi tarjima!
 ```
 
-### Usul 2 — bir qatorli skript (repo klonlangan holda)
+> O'rnatmasdan ham ishga tushirish mumkin (repo papkasida turganda):
+> ```bash
+> pip install -r requirements.txt
+> python -m toopdf --help
+> ```
+
+Agar `toopdf: command not found` chiqsa — 2-qadamdagi virtual muhit faollashmagan, uni qayta aktivlashtiring yoki `python -m toopdf --help` deb ishlatib ko'ring.
+
+### Usul 2 — PyPI dan pip/pipx orqali (eng tez)
+
+```bash
+pipx install toopdf        # eng toza usul (tizimni ifloslamaydi)
+# yoki
+pip install toopdf         # oddiy pip
+```
+
+### Usul 3 — Bir qatorli skript (repo klonlangan holda, hamma narsani avtomat qiladi)
 
 ```bash
 # Linux / macOS
@@ -38,6 +70,14 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
 Skript avtomatik: Python versiyasini tekshiradi → virtualenv yaratadi → `toopdf` ni PATH'ga qo'yadi. Tizimga hech narsa zarar yetkazmaydi.
+
+### ✅ O'rnatish to'g'ri bo'lganini tekshirish
+
+```bash
+toopdf --version    # toopdf version 0.4.x chiqishi kerak
+which toopdf        # Linux/macOS — yo'lni ko'rsatadi
+where toopdf        # Windows — yo'lni ko'rsatadi
+```
 
 ## Imkoniyatlar
 
@@ -69,7 +109,7 @@ pip install -e ".[dev]"
 
 ```bash
 # Vositalar ro'yxati
-toopdf list
+toopdf list-tools
 
 # PDF tarjima (en → uz)
 toopdf translate test.pdf --from en --to uz
@@ -206,6 +246,7 @@ toopdf/
 ├── src/
 │   └── toopdf/
 │       ├── __init__.py      # Paket init
+│       ├── __main__.py       # python -m toopdf (o'rnatmasdan ishga tushirish)
 │       ├── bot.py            # Telegram bot (ixtiyoriy)
 │       ├── cli.py            # CLI interfeys (typer) — ASOSIY KIRISH NOKTI
 │       ├── client.py         # Asosiy kutubxona (httpx)
