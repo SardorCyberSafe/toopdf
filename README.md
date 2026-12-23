@@ -1,26 +1,43 @@
-# Toopdf
+# Toopdf CLI
 
-Brauzersiz PDF bilan ishlash vositasi. Terminal va Telegram orqali PDF tarjima, konvertatsiya va boshqa amallar.
+**To'liq CLI** PDF bilan ishlash vositasi — brauzer, server yoki qo'shimcha ilovasiz. Terminal va Telegram orqali PDF tarjima, konvertatsiya va boshqa amallar.
 
 > 💡 **Barcha vositalar bepul!** Hech qanday to'lov yoki obuna talab qilinmaydi. PDF bilan bog'liq barcha amallarni tekin bajaring.
+>
+> ⚠️ Streamlit web interfeysi butunlay olib tashlandi — loyiha endi **faqat CLI** sifatida ishlaydi.
 
-## 🌐 Web interfeys (Streamlit)
+## 🚀 Tez o'rnatish (Linux / macOS / Windows)
 
-Brauzer orqali ishlash uchun:
+### Usul 1 — pip (barcha OS lar uchun, tavsiya etiladi)
 
-**[Streamlit Community Cloud](https://toopdf.streamlit.app)** (kelajakda)
-
-Yoki local ishga tushirish:
 ```bash
-pip install streamlit toopdf
-streamlit run app.py
+# Python 3.10+ kerak
+pipx install toopdf        # eng toza usul (tizemni ifloslamaydi)
+# yoki
+pip install toopdf         # oddiy pip
+# yoki lokaldagi koddan
+git clone https://github.com/toopdf/toopdf && cd toopdf
+pip install -e .
 ```
 
-Web interfeysda:
-1. PDF fayl yuklang
-2. Vositani tanlang
-3. "Ishga tushirish" tugmasini bosing
-4. Natijani yuklab oling
+O'rnatgach, hamma joyda bitta buyruq ishlaydi:
+
+```bash
+toopdf --help
+toopdf translate hujjat.pdf --from en --to uz
+```
+
+### Usul 2 — bir qatorli skript (repo klonlangan holda)
+
+```bash
+# Linux / macOS
+bash install.sh
+
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+Skript avtomatik: Python versiyasini tekshiradi → virtualenv yaratadi → `toopdf` ni PATH'ga qo'yadi. Tizimga hech narsa zarar yetkazmaydi.
 
 ## Imkoniyatlar
 
@@ -31,19 +48,24 @@ Web interfeysda:
 - **Stealth** — brauzerdek soxta headerlar, delay, cookie saqlash
 - **Xavfsiz** — input validatsiya, rate limiting, shifrlangan cookie'lar
 
-## O'rnatish
+## O'rnatish (batafsil)
 
 ```bash
-# CLI uchun
-pip install toopdf
+# CLI uchun (Linux, macOS, Windows — bir xil)
+pip install toopdf          # yoki: pipx install toopdf
 
 # Telegram bot bilan
-pip install toopdf[bot]
+pip install "toopdf[bot]"
+
+# Kod tahlildan (repo ichida)
+pip install -e ".[dev]"
 ```
+
+`pyproject.toml` da `[project.scripts]` orqali `toopdf` va `toopdf-bot` buyruqlari avtomatik yaratiladi — bu kod bitta joyda ishga tushsa, u hamma OS da (Linux/macOS/Windows) bir xil ishlaydi.
 
 ## Ishlatish
 
-### 1. 📋 CLI orqali
+### 1. 📋 CLI orqali (asosiy interfeys)
 
 ```bash
 # Vositalar ro'yxati
@@ -184,18 +206,22 @@ toopdf/
 ├── src/
 │   └── toopdf/
 │       ├── __init__.py      # Paket init
-│       ├── bot.py            # Telegram bot
-│       ├── cli.py            # CLI interfeys (typer)
+│       ├── bot.py            # Telegram bot (ixtiyoriy)
+│       ├── cli.py            # CLI interfeys (typer) — ASOSIY KIRISH NOKTI
 │       ├── client.py         # Asosiy kutubxona (httpx)
-│       ├── config.py         # Konfiguratsiya (pydantic)
+│       ├── config.py         # Konfiguratsiya
 │       └── exceptions.py     # Xatolik klasslari
 ├── tests/
 │   ├── conftest.py           # Pytest fixture'lar
 │   ├── test_client.py        # Client testlari
 │   └── test_cli.py           # CLI testlari
-├── pyproject.toml
+├── install.sh                # Linux/macOS bir qatorli o'rnatuvchi
+├── install.ps1               # Windows bir qatorli o'rnatuvchi
+├── pyproject.toml            # [project.scripts] → toopdf, toopdf-bot
 └── README.md
 ```
+
+Eslatma: avvalgi `app.py` (Streamlit) va `.streamlit/` o'chirildi — loyiha endi sof CLI.
 
 ## Testlar
 
