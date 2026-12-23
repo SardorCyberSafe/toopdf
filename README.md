@@ -70,6 +70,26 @@ toopdf --help
 toopdf translate --help
 ```
 
+#### 👨‍💻 Programmistlar uchun rejimlar (v0.4.3+)
+
+```bash
+# Mashina-o'qiydigan JSON (skriptlar / jq uchun)
+toopdf --json translate test.pdf -o out.pdf | jq -r .output
+toopdf --json list-tools | jq '.tools[]'
+
+# CI/CD va skriptlar: hech qanday savol, hech qanday bezak
+toopdf --yes batch *.pdf --tool pdf-to-word -j 4 --quiet
+
+# Unix pipe'lar: stdin/stdout
+cat doc.pdf | toopdf translate - -o - > translated.pdf
+toopdf convert pdf-to-text doc.pdf -o - | grep -i "keyword"
+
+# Muhit o'zgaruvchilari bayroqlar o'rniga ishlaydi
+TOOPDF_JSON=1 TOOPDF_YES=1 toopdf batch *.pdf -t compress-pdf
+
+# Chiqish kodlari: 0 = OK, 1 = xato, 2 = noto'g'ri ishlatish, 130 = Ctrl+C
+```
+
 ### 2. 🤖 Telegram Bot orqali
 
 ```bash

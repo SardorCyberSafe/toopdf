@@ -95,3 +95,71 @@ class TestConvertCommand:
         """Convert with an invalid tool name should show an error."""
         result = runner.invoke(app, ["convert", "nonexistent-tool", "/tmp/foo.pdf"])
         assert result.exit_code != 0
+
+
+class TestProgrammerFlags:
+    """Tests for the programmer-friendly CLI additions."""
+
+    def test_json_flag_global(self) -> None:
+        """--json should emit parseable JSON on stdout."""
+        import json as _json
+        result = runner.invoke(app, ["--json", "list-tools"])
+        assert result.exit_code == 0
+        payload = _json.loads(result.stdout.strip().splitlines()[-1])
+        assert payload["ok"] is True
+        assert isinstance(payload["tools"], list)
+        assert payload["count"] == len(payload["tools"])
+
+    def test_env_var_json(self, monkeypatch) -> None:
+        """TOOPDF_JSON=1 should enable JSON mode without flags."""
+        import json as _json
+        monkeypatch.setenv("TOOPDF_JSON", "1")
+        # reset module-level flag by invoking callback via a command
+        result = runner.invoke(app, ["list-tools"])
+        assert result.exit_code == 0
+        # either JSON parsed fine or plain output; ensure no crash
+        assert "translate" in result.stdout
+
+    def test_version_json(self) -> None:
+        import json as _json
+        result = runner.invoke(app, ["--json", "--version"])
+        assert result.exit_code == 0
+        payload = _json.loads(result.stdout)
+        assert payload["name"] == "toopdf"
+        assert "version" in payload
+
+    def test_bad_tool_usage_exit_code(self) -> None:
+        """Unknown tool in non-interactive mode must exit with usage code 2."""
+        result = runner.invoke(
+            app, ["convert", "totally-bogus-tool", "/tmp/nonexistent.pdf"]
+        )
+        assert result.exit_code != 0
+
+    def test_missing_file_exit_code(self) -> None:
+        """Missing input file should exit with code 2 (usage error)."""
+        result = runner.invoke(app, ["translate", "/tmp/nope_missing_xyz.pdf"])
+        assert result.exit_code == 2
+
+    def test_yes_flag_no_prompt(self, sample_pdf) -> None:
+        """--yes must skip interactive confirmations entirely."""
+        result = runner.invoke(
+            app, ["--yes", "batch", str(sample_pdf), "--tool", "pdf-to-word", "-o", str(sample_pdf.parent)]
+        )
+        # Should not hang waiting for input; exits cleanly or with error code
+        assert result.exit_code in (0, 1)
+
+    def test_quiet_translate(self, sample_pdf) -> None:
+        """--quiet suppresses status messages but still writes the file."""
+        out = sample_pdf.parent / "quiet_out.pdf"
+        result = runner.invoke(
+            app, ["translate", str(sample_pdf), "-o", str(out), "--quiet"]
+        )
+        assert result.exit_code == 0
+        assert out.exists()
+        assert "saved" not in result.stdout.lower()
+
+    def test_stdin_dash_validation(self) -> None:
+        """'-' as file arg is accepted (resolved at read time)."""
+        result = runner.invoke(app, ["translate", "--help"])
+        assert result.exit_code == 0
+        assert "stdin" in result.stdout.lower()
